@@ -1,148 +1,235 @@
-import tensorflow as tf
-import matplotlib.pyplot as plt
-import numpy as np
-from sklearn.metrics import confusion_matrix, classification_report
+import itertools
+import json
 import logging
 from abc import ABC, abstractmethod
-from typing import List, Dict
+from dataclasses import dataclass, field
 from pathlib import Path
-import json
+from typing import NamedTuple
 
+import matplotlib.pyplot as plt
+import numpy as np
+import tensorflow as tf
+from sklearn.metrics import classification_report, confusion_matrix
+
+logger = logging.getLogger(__name__)
 logging.basicConfig(
     level=logging.INFO,
-    format='%(asctime)s - %(levelname)s - %(message)s'
+    format="%(asctime)s - %(levelname)s - %(message)s",
 )
 
-class ModelEvaluationStrategy(ABC):
-    
+
+
+
+class EvaluationResults(NamedTuple):
+    """All artefacts produced by a single evaluation run."""
+    test_loss: float
+    test_accuracy: float
+    classification_report: dict
+    confusion_matrix: np.ndarray
+
+
+
+
+@dataclass
+class EvaluationConfig:
+    output_dir: Path = field(default_factory=lambda: Path("data/evaluation"))
+    model_path: Path = field(default_factory=lambda: Path("data/models/pest_classifier.keras"))
+    processed_dir: Path = field(default_factory=lambda: Path("data/processed"))
+    confusion_matrix_figsize: tuple[int, int] = (15, 7)
+    confusion_matrix_text_size: int = 10
+    normalize_confusion_matrix: bool = False
+
+
+
+
+class EvaluationStrategy(ABC):
+
     @abstractmethod
-    def evaluate_model(self, model: tf.keras.Model, test_images: List[np.ndarray], 
-                      test_labels: List[np.ndarray], class_names: List[str]) -> Dict:
+    def evaluate(
+        self,
+        model: tf.keras.Model,
+        test_images: np.ndarray,
+        test_labels: np.ndarray,
+        class_names: list[str],
+    ) -> EvaluationResults:
+        """Evaluate model and return structured results."""
 
-        pass
 
-class ModelEvaluation(ModelEvaluationStrategy):
-    
-    def __init__(self, output_dir: str = "data/evaluation"):
 
-        self.output_dir = Path(output_dir)
-        self.output_dir.mkdir(parents=True, exist_ok=True)
-    
-    def evaluate_model(self, model: tf.keras.Model, test_images: List[np.ndarray], 
-                      test_labels: List[np.ndarray], class_names: List[str]) -> Dict:
-        
 
-        logging.info("Evaluating model on test set")
-        
-        test_images = np.array(test_images)
-        test_labels = np.array(test_labels)
-        
+class ClassifierEvaluation(EvaluationStrategy):
+    """
+    Evaluates a Keras classifier: computes loss/accuracy, generates a
+    classification report and confusion matrix, and persists all artefacts.
+    """
+
+    def __init__(self, config: EvaluationConfig | None = None) -> None:
+        self.config = config or EvaluationConfig()
+        self.config.output_dir.mkdir(parents=True, exist_ok=True)
+
+
+
+    def evaluate(
+        self,
+        model: tf.keras.Model,
+        test_images: np.ndarray,
+        test_labels: np.ndarray,
+        class_names: list[str],
+    ) -> EvaluationResults:
+        logger.info("Evaluating model on %d test samples", len(test_images))
+
         test_loss, test_accuracy = model.evaluate(test_images, test_labels, verbose=0)
-        metrics = {"test_loss": float(test_loss), "test_accuracy": float(test_accuracy)}
-        logging.info(f"Test loss: {test_loss:.4f}, Test accuracy: {test_accuracy:.4f}")
-        
-        pred_probs = model.predict(test_images, verbose=0)
-        pred_labels = np.argmax(pred_probs, axis=1)
-        true_labels = np.argmax(test_labels, axis=1)
-        
-        report = classification_report(true_labels, pred_labels, target_names=class_names, output_dict=True)
-        with open(self.output_dir / "classification_report.json", "w") as f:
-            json.dump(report, f, indent=4)
-        logging.info(f"Saved classification report to {self.output_dir / 'classification_report.json'}")
-        
-        self.make_confusion_matrix(
-            y_true=true_labels,
-            y_pred=pred_labels,
-            classes=class_names,
-            savefig=True,
-            filepath=self.output_dir / "confusion_matrix.png"
+        logger.info("Test loss: %.4f  |  Test accuracy: %.4f", test_loss, test_accuracy)
+
+        pred_labels, true_labels = self._predict(model, test_images, test_labels)
+        report = self._build_classification_report(true_labels, pred_labels, class_names)
+        cm = confusion_matrix(true_labels, pred_labels)
+
+        results = EvaluationResults(
+            test_loss=float(test_loss),
+            test_accuracy=float(test_accuracy),
+            classification_report=report,
+            confusion_matrix=cm,
         )
-        
-        with open(self.output_dir / "metrics.json", "w") as f:
-            json.dump(metrics, f, indent=4)
-        logging.info(f"Saved metrics to {self.output_dir / 'metrics.json'}")
-        
-        return metrics
 
-    def make_confusion_matrix(self, y_true: np.ndarray, y_pred: np.ndarray, classes: List[str] = None, 
-                             figsize: tuple = (15, 7), text_size: int = 10, norm: bool = False, 
-                             savefig: bool = False, filepath: Path = None) -> None:
+        self._save_results(results, class_names)
+        return results
 
-        cm = confusion_matrix(y_true, y_pred)
-        if norm:
-            cm_norm = cm.astype("float") / cm.sum(axis=1)[:, np.newaxis]
-        else:
-            cm_norm = cm
-        
+
+
+    @staticmethod
+    def _predict(
+        model: tf.keras.Model,
+        images: np.ndarray,
+        labels: np.ndarray,
+    ) -> tuple[np.ndarray, np.ndarray]:
+        pred_probs = model.predict(images, verbose=0)
+        return np.argmax(pred_probs, axis=1), np.argmax(labels, axis=1)
+
+    @staticmethod
+    def _build_classification_report(
+        true_labels: np.ndarray,
+        pred_labels: np.ndarray,
+        class_names: list[str],
+    ) -> dict:
+        return classification_report(
+            true_labels, pred_labels, target_names=class_names, output_dict=True
+        )
+
+
+
+    def _save_results(self, results: EvaluationResults, class_names: list[str]) -> None:
+        out = self.config.output_dir
+
+        metrics_path = out / "metrics.json"
+        with metrics_path.open("w") as f:
+            json.dump({"test_loss": results.test_loss, "test_accuracy": results.test_accuracy}, f, indent=4)
+        logger.info("Saved metrics to '%s'", metrics_path)
+
+        report_path = out / "classification_report.json"
+        with report_path.open("w") as f:
+            json.dump(results.classification_report, f, indent=4)
+        logger.info("Saved classification report to '%s'", report_path)
+
+        cm_path = out / "confusion_matrix.png"
+        self._plot_confusion_matrix(results.confusion_matrix, class_names, save_path=cm_path)
+        logger.info("Saved confusion matrix to '%s'", cm_path)
+
+    def _plot_confusion_matrix(
+        self,
+        cm: np.ndarray,
+        class_names: list[str],
+        save_path: Path,
+    ) -> None:
+        cfg = self.config
+        normalize = cfg.normalize_confusion_matrix
+        text_size = cfg.confusion_matrix_text_size
+
+        cm_display = cm.astype("float") / cm.sum(axis=1, keepdims=True) if normalize else cm
         n_classes = cm.shape[0]
-        fig, ax = plt.subplots(figsize=figsize)
-        cax = ax.matshow(cm, cmap=plt.cm.Blues)
+        threshold = (cm.max() + cm.min()) / 2.0
+
+        fig, ax = plt.subplots(figsize=cfg.confusion_matrix_figsize)
+        cax = ax.matshow(cm_display, cmap=plt.cm.Blues)
         fig.colorbar(cax)
 
-        labels = classes if classes else np.arange(n_classes)
         ax.set(
             title="Confusion Matrix",
             xlabel="Predicted label",
             ylabel="True label",
             xticks=np.arange(n_classes),
             yticks=np.arange(n_classes),
-            xticklabels=labels,
-            yticklabels=labels
+            xticklabels=class_names,
+            yticklabels=class_names,
         )
-
         ax.xaxis.set_label_position("bottom")
         ax.xaxis.tick_bottom()
         plt.xticks(rotation=90, fontsize=text_size)
         plt.yticks(fontsize=text_size)
 
-        threshold = (cm.max() + cm.min()) / 2.
         for i, j in itertools.product(range(n_classes), range(n_classes)):
-            text = f"{cm[i, j]} ({cm_norm[i, j]*100:.1f}%)" if norm else f"{cm[i, j]}"
-            plt.text(
-                j, i, text,
-                horizontalalignment="center",
+            value = cm_display[i, j]
+            label = f"{value:.2f}" if normalize else f"{int(value)}"
+            ax.text(
+                j, i, label,
+                ha="center",
                 color="white" if cm[i, j] > threshold else "black",
-                size=text_size
+                fontsize=text_size,
             )
 
-        if savefig and filepath:
-            fig.savefig(filepath, bbox_inches='tight')
-            logging.info(f"Saved confusion matrix to {filepath}")
+        fig.savefig(save_path, bbox_inches="tight")
         plt.close(fig)
+
+
+
+
+def evaluate_classifier(
+    model: tf.keras.Model,
+    test_images: np.ndarray,
+    test_labels: np.ndarray,
+    class_names: list[str],
+    config: EvaluationConfig | None = None,
+) -> EvaluationResults:
+    """Convenience wrapper: evaluate a classifier and return structured results."""
+    evaluator = ClassifierEvaluation(config=config)
+    return evaluator.evaluate(model, test_images, test_labels, class_names)
+
 
 def main() -> None:
     try:
-        logging.info("Starting model evaluation")
-        
-       
-        data_dir = Path("data/processed")
-        test_images = np.load(data_dir / "test_images.npy")
-        test_labels = np.load(data_dir / "test_labels.npy")
-        test_images = test_images.tolist()  
-        test_labels = test_labels.tolist()
-        
- 
-        class_names = [f"class_{i}" for i in range(8)] 
-        
-        model_path = Path("data/models/pest_classifier.h5")
-        if not model_path.exists():
-            raise FileNotFoundError(f"Model file not found at {model_path}")
-        model = tf.keras.models.load_model(model_path)
-        logging.info(f"Loaded model from {model_path}")
-        
-        evaluator = ModelEvaluation(output_dir="data/evaluation")
-        metrics = evaluator.evaluate_model(
+        logger.info("Starting model evaluation pipeline")
+        config = EvaluationConfig()
+
+        logger.info("Loading test data from '%s'", config.processed_dir)
+        test_images: np.ndarray = np.load(config.processed_dir / "test_images.npy")
+        test_labels: np.ndarray = np.load(config.processed_dir / "test_labels.npy")
+
+        num_classes = test_labels.shape[1]
+        class_names = [f"class_{i}" for i in range(num_classes)]
+
+        if not config.model_path.exists():
+            raise FileNotFoundError(f"Model not found at '{config.model_path}'")
+        logger.info("Loading model from '%s'", config.model_path)
+        model = tf.keras.models.load_model(config.model_path)
+
+        results = evaluate_classifier(
             model=model,
             test_images=test_images,
             test_labels=test_labels,
-            class_names=class_names
+            class_names=class_names,
+            config=config,
         )
-        
-        logging.info("Model evaluation completed successfully")
-        
+
+        logger.info(
+            "Evaluation complete — loss: %.4f  |  accuracy: %.4f",
+            results.test_loss,
+            results.test_accuracy,
+        )
+
     except Exception as e:
-        logging.error(f"Error in main: {e}")
+        logger.error("Evaluation pipeline failed: %s", e)
         raise
+
 
 if __name__ == "__main__":
     main()
